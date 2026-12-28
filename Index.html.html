@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DX21 Editor</title>
+<style>
+body{font:14px -apple-system,sans-serif;margin:12px;background:#17161a;color:#e8e4d8;color-scheme:dark}
+button,select,input[type=text],#name{font:inherit;padding:8px 10px;margin:2px;background:#2b2a30;color:#e8e4d8;border:1px solid #555;border-radius:4px}
+button.hot{background:#a83269}
+#name{font:20px monospace;background:#9bbf4a;color:#14210a;text-transform:none}
+#bank{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;margin:8px 0}
+#bank button{margin:0;text-align:left;overflow:hidden;white-space:nowrap}
+#bank .on{background:#178f86;color:#fff}
+#ed{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px}
+fieldset{border:1px solid #178f86;border-radius:6px}legend{color:#4fd0c4}
+label.p{display:grid;grid-template-columns:72px 1fr 26px;align-items:center;gap:6px}
+input{accent-color:#d0488a}svg{width:100%;height:60px;background:#0d0d10}
+#alg{height:150px;max-width:220px;display:block}
+h1{font-size:18px;letter-spacing:3px;border-bottom:4px solid #d0488a;margin:0 0 8px}
+</style></head><body>
+<h1>DX21 VOICE EDITOR</h1>
+<div>In <select id="in"></select> Out <select id="out"></select> Ch <select id="ch"></select> <span id="st"></span></div>
+<div><button id="side" class="hot"></button><button id="get">Fetch</button><button id="put">Send bank</button>
+<button id="exp">Save .syx</button> Open <input type="file" id="file"></div>
+<div><button id="undo">↶ Undo</button><button id="redo">↷ Redo</button><button id="rnd" class="hot">Random</button><button id="mut" class="hot">Mutate</button><button id="copy">Copy voice</button><button id="paste">Paste voice</button></div>
+<div id="bank"></div>
+<input id="name" maxlength="10"><svg id="alg" viewBox="0 0 160 160"></svg>
+<div id="ed"></div>
+<script>
+const $=id=>document.getElementById(id),say=t=>$('st').textContent=t;
+function init(){const v=new Array(128).fill(0);
+ for(let o=0;o<4;o++)v.splice(o*10,10,31,0,0,7,15,0,0,o==3?90:0,4,3);
+ v[46]=24;v[47]=2;[...'INIT VOICE'].forEach((c,i)=>v[57+i]=c.charCodeAt(0));
+ v.splice(67,6,99,99,99,50,50,50);return v}
+const fresh=()=>Array.from({length:32},init);
+let banks=[fresh(),fresh()],side=0,cur=0,clip=null,midi=null,buf=[],timer,locks={};
+try{const s=JSON.parse(localStorage.dx21);if(s.length==32)banks[0]=s;else if(s.length==2)banks=s}catch(e){}
+let hist=[JSON.stringify(banks)],at=0;
+const voice=()=>banks[side][cur];
+function commit(){const s=JSON.stringify(banks);if(s==hist[at])return;
+ hist.length=at+1;hist.push(s);if(hist.length>100)hist.shift();at=hist.length-1;
+ try{localStorage.dx21=s}catch(e){say('Autosave failed, use Save .syx')}}
+function step(d){if(!hist[at+d])return;at+=d;banks=JSON.parse(hist[at]);
+ try{localStorage.dx21=hist[at]}catch(e){}draw();play()}
+const sum=d=>(128-(d.reduce((a,b)=>a+b,0)&127))&127;
+const name=v=>String.fromCharCode(...v.slice(57,67));
+const OP=[['Attack',0,0,5,31],['Decay 1',1,0,5,31],['Decay 2',2,0,5,31],['Release',3,0,4,15],['D1 level',4,0,4,15],['Level',7,0,7,99],['Freq',8,0,6,63],['Detune',9,0,3,6],['Vel sens',6,0,3,7],['Lvl scale',5,0,7,99],['Rate scale',9,3,2,3],['EG bias',6,3,3,7],['Amp mod',6,6,1,1]];
+const GROUPS={Voice:[['Algorithm',40,0,3,7],['Feedback',40,3,3,7],['Transpose',46,0,6,48]],
+LFO:[['Speed',41,0,7,99],['Delay',42,0,7,99],['Pitch depth',43,0,7,99],['Amp depth',44,0,7,99],['Wave',45,0,2,3],['Pitch sens',45,4,3,7],['Amp sens',45,2,2,3],['Sync',40,6,1,1]],
+Function:[['Bend range',47,0,4,12],['Chorus',48,4,1,1],['Mono',48,3,1,1],['Sustain sw',48,2,1,1],['Porta sw',48,1,1,1],['Porta mode',48,0,1,1],['Porta time',49,0,7,99],['Foot vol',50,0,7,99],['MW pitch',51,0,7,99],['MW amp',52,0,7,99]]};
+const OFF={1:30,2:10,3:20,4:0};
+const get=(v,b,s,n)=>(v[b]>>s)&((1<<n)-1);
+const set=(v,b,s,n,x)=>{const m=((1<<n)-1)<<s;v[b]=(v[b]&~m)|(x<<s)};
+const CARRIERS=[[1],[1],[1],[1],[1,3],[1,2,3],[1,2,3],[1,2,3,4]];
+const rand=(a,b)=>a+Math.floor(Math.random()*(b-a+1));
+
+function random(){const v=voice();
+ if(!locks.Voice){set(v,40,0,3,rand(0,7));set(v,40,3,3,rand(0,7))}
+ if(!locks.LFO){[rand(10,70),rand(0,40),rand(0,12),0].forEach((x,i)=>v[41+i]=x);v[45]=rand(0,3)|rand(0,4)<<4}
+ const car=CARRIERS[v[40]&7];
+ for(let n=1;n<=4;n++){if(locks['Op '+n])continue;const c=car.includes(n),o=OFF[n];
+  [rand(c?20:12,31),rand(0,18),rand(0,8),rand(5,12),rand(c?8:2,15),rand(0,20),rand(0,3),c?rand(82,99):rand(20,85),rand(0,20),rand(2,4)|rand(0,2)<<3].forEach((x,i)=>v[o+i]=x)}
+ const t='RND '+rand(100,999);for(let i=0;i<10;i++)v[57+i]=(t[i]||' ').charCodeAt(0)}
+function mutate(){const v=voice();
+ const nudge=(b,s,n,max,min=0)=>{if(Math.random()>.25)return;const d=rand(1,Math.max(1,Math.round(max*.08)))*(Math.random()<.5?-1:1);set(v,b,s,n,Math.min(max,Math.max(min,get(v,b,s,n)+d)))};
+ if(!locks.Voice)nudge(40,3,3,7);
+ if(!locks.LFO)GROUPS.LFO.slice(0,4).forEach(p=>nudge(p[1],p[2],p[3],p[4]));
+ for(let n=1;n<=4;n++)if(!locks['Op '+n])OP.slice(0,11).forEach(([t,b,s,w,max])=>{
+  nudge(OFF[n]+b,s,w,max,t=='Level'&&CARRIERS[v[40]&7].includes(n)?Math.min(70,v[OFF[n]+b]):0)})}
+
+function single(v){const d=[];
+ for(let o=0;o<4;o++){const p=v.slice(o*10,o*10+10);d.push(p[0],p[1],p[2],p[3],p[4],p[5],p[9]>>3&3,p[6]>>3&7,p[6]>>6&1,p[6]&7,p[7],p[8],p[9]&7)}
+ const a=v[40],l=v[45],s=v[48];
+ d.push(a&7,a>>3&7,v[41],v[42],v[43],v[44],a>>6&1,l&3,l>>4&7,l>>2&3,v[46],s>>3&1,v[47],s&1,v[49],v[50],s>>2&1,s>>1&1,s>>4&1);
+ return d.concat(v.slice(51,73))}
+const dev=()=>+$('ch').value-1;
+function send(bytes){const o=midi&&midi.outputs.get($('out').value);if(!o)return say('Choose an Out port');try{o.send(bytes)}catch(e){say(e.message)}}
+function play(){clearTimeout(timer);timer=setTimeout(()=>{const d=single(voice());send([0xF0,0x43,dev(),3,0,93,...d,sum(d),0xF7])},250)}
+
+function envelope(el,o){const v=voice(),[ar,d1,d2,rr,dl,,,lv]=v.slice(o,o+8),h=l=>58-l*55;
+ const p=lv/99,s=p*dl/15,a=5+(31-ar)*2,b=a+5+(31-d1)*2,e=s*(1-d2/40);
+ el.innerHTML=`<polyline fill="none" stroke="#4fd0c4" stroke-width="2" points="0,58 ${a},${h(p)} ${b},${h(s)} ${b+60},${h(e)} ${b+65+(15-rr)*4},58"/>`}
+function diagram(){const A=[['15,30 15,20 15,10 15,0','43 32 21'],['15,30 15,20 10,10 20,10','32 42 21'],['15,30 10,20 10,10 20,20','32 21 41'],['15,30 20,20 10,20 10,10','43 31 21'],['10,30 10,20 20,30 20,20','21 43'],['5,30 15,30 25,30 15,20','41 42 43'],['5,30 15,30 25,30 25,20','43'],['0,30 10,30 20,30 30,30','']][voice()[40]&7];
+ const P=A[0].split(' ').map(s=>s.split(',').map(x=>x*4+20));
+ $('alg').innerHTML=A[1].split(' ').filter(Boolean).map(([f,t])=>`<line x1="${P[f-1][0]}" y1="${P[f-1][1]}" x2="${P[t-1][0]}" y2="${P[t-1][1]}" stroke="#aaa"/>`).join('')+
+ P.map(([x,y],i)=>`<rect x="${x-13}" y="${y-13}" width="26" height="26" fill="${CARRIERS[voice()[40]&7].includes(i+1)?'#178f86':'#a83269'}"/><text x="${x-4}" y="${y+5}" fill="#fff">${i+1}</text>`).join('')}
+
+function group(title,params,base){const f=document.createElement('fieldset');
+ f.innerHTML='<legend>'+title+(title=='Function'?'':' <label><input type="checkbox">lock</label>')+'</legend>';
+ const k=f.querySelector('input');if(k){k.checked=!!locks[title];k.onchange=()=>locks[title]=k.checked}
+ let g;if(base!==undefined){g=document.createElementNS('http://www.w3.org/2000/svg','svg');g.setAttribute('viewBox','0 0 260 60');g.setAttribute('preserveAspectRatio','none');f.append(g);envelope(g,base)}
+ params.forEach(([t,b,s,n,max])=>{b+=base||0;const l=document.createElement('label');l.className='p';
+  l.innerHTML=t+'<input type="range" min="0" max="'+max+'"><output></output>';
+  const r=l.querySelector('input'),out=l.querySelector('output'),v=voice();r.value=out.value=get(v,b,s,n);
+  r.oninput=()=>{set(v,b,s,n,+r.value);out.value=r.value;if(g)envelope(g,base);diagram();play()};
+  r.onchange=commit;f.append(l)});$('ed').append(f)}
+function list(){$('bank').innerHTML='';banks[side].forEach((v,i)=>{const b=document.createElement('button');
+ b.textContent=(i<16?'A':'B')+(i%16+1)+' '+name(v);if(i==cur)b.className='on';b.onclick=()=>{cur=i;draw();play()};$('bank').append(b)})}
+function draw(){list();diagram();$('side').textContent=side?'Showing: Bank 2':'Showing: Bank 1';$('name').value=name(voice()).trim();$('ed').innerHTML='';
+ for(const t in GROUPS)group(t,GROUPS[t]);for(let n=1;n<=4;n++)group('Op '+n,OP,OFF[n])}
+const change=fn=>()=>{fn();commit();draw();play()};
+$('rnd').onclick=change(random);$('mut').onclick=change(mutate);
+$('undo').onclick=()=>step(-1);$('redo').onclick=()=>step(1);
+$('side').onclick=()=>{side=1-side;draw()};
+$('copy').onclick=()=>{clip=[...voice()];say('Copied '+name(clip))};
+$('paste').onclick=change(()=>{if(clip)banks[side][cur]=[...clip]});
+$('name').onchange=e=>{const t=e.target.value.padEnd(10);for(let i=0;i<10;i++)voice()[57+i]=t.charCodeAt(i)&127;commit();list();play()};
+
+function load(a){const i=a.findIndex((x,j)=>x==0xF0&&a[j+1]==0x43&&a[j+3]==4);
+ if(i<0||a.length<i+4104)return say('Not a DX21 32-voice bank');
+ const d=a.slice(i+6,i+4102);if(sum(d)!=a[i+4102])return say('Bad checksum, not loaded');
+ for(let k=0;k<32;k++)banks[side][k]=d.slice(k*128,k*128+128);commit();draw();say('Loaded into Bank '+(side+1)+' (Undo reverts)')}
+$('get').onclick=()=>{buf=[];send([0xF0,0x43,0x20+dev(),4,0xF7]);say('Requested bank')};
+$('put').onclick=()=>{if(!confirm('Overwrite all 32 voices in the DX21?'))return;const d=banks[side].flat();send([0xF0,0x43,dev(),4,0x20,0,...d,sum(d),0xF7]);say('Bank sent, check the synth')};
+$('exp').onclick=()=>{const d=banks[side].flat(),a=document.createElement('a');
+ a.href=URL.createObjectURL(new Blob([new Uint8Array([0xF0,0x43,0,4,0x20,0,...d,sum(d),0xF7])]));a.download='dx21-bank'+(side+1)+'.syx';a.click()};
+$('file').onchange=async e=>{const f=e.target.files[0];if(f)load([...new Uint8Array(await f.arrayBuffer())]);e.target.value=''};
+for(let i=1;i<=16;i++)$('ch').add(new Option(i,i));
+try{$('ch').value=localStorage.dx21ch||1}catch(e){}
+$('ch').onchange=()=>{try{localStorage.dx21ch=$('ch').value}catch(e){}};
+function receive(e){for(const x of e.data){if(x>=0xF8)continue;if(x==0xF0)buf=[x];else if(buf.length){buf.push(x);if(x==0xF7){if(buf.length==4104)load(buf);buf=[]}}}}
+function ports(){for(const [id,map] of [['in',midi.inputs],['out',midi.outputs]]){const s=$(id),old=s.value;s.innerHTML='';map.forEach(p=>s.add(new Option(p.name,p.id)));if(map.has(old))s.value=old}
+ midi.inputs.forEach(p=>p.onmidimessage=null);const i=midi.inputs.get($('in').value);if(i)i.onmidimessage=receive}
+draw();
+if(navigator.requestMIDIAccess)navigator.requestMIDIAccess({sysex:true}).then(m=>{midi=m;m.onstatechange=e=>{if(e.port.state)ports()};$('in').onchange=ports;ports();say('MIDI ready')},()=>say('MIDI/SysEx permission refused'));
+else say('No Web MIDI here: offline editing only');
+</script></body></html>
